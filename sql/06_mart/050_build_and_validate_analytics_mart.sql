@@ -534,7 +534,7 @@ BEGIN TRY
                 AS month_start,
             COUNT_BIG(*) AS initiated_count,
             SUM(send_amount_gbp_equivalent) AS initiated_volume,
-            SUM(transfer_fee) AS fee_amount,
+            SUM(CONVERT(DECIMAL(19,4), CASE WHEN send_currency = 'GBP' THEN transfer_fee ELSE transfer_fee * CONVERT(DECIMAL(19,10), send_amount_gbp_equivalent / NULLIF(send_amount, 0)) END)) AS fee_amount,
             SUM(CONVERT(BIGINT, is_failed_transaction)) AS failed_count,
             SUM(CONVERT(BIGINT, is_payment_exception)) AS exception_count,
             SUM(CONVERT(BIGINT, is_compliance_hold)) AS hold_count,
@@ -621,7 +621,7 @@ SELECT
     SUM(a.refunded_transaction_count) AS refunded_transactions,
     SUM(a.initiated_volume_gbp) AS initiated_volume_gbp,
     SUM(a.deposited_volume_gbp) AS deposited_volume_gbp,
-    SUM(a.transfer_fee_amount) AS transfer_fee_amount,
+    SUM(a.transfer_fee_amount) AS transfer_fee_gbp,
     CONVERT(DECIMAL(9,4),
         100.0 * SUM(a.incomplete_attempt_count)
         / NULLIF(SUM(a.transaction_attempt_count), 0)) AS incomplete_attempt_rate_pct
@@ -787,10 +787,30 @@ SELECT TOP (12) *
 FROM mart.vw_monthly_business_metrics
 ORDER BY month_start_date DESC;
 
+;WITH expected AS
+(
+    SELECT initiated_date_key / 100 * 100 + 1 AS month_key,
+           SUM(CONVERT(DECIMAL(19,4), CASE WHEN send_currency = 'GBP' THEN transfer_fee ELSE transfer_fee * CONVERT(DECIMAL(19,10), send_amount_gbp_equivalent / NULLIF(send_amount, 0)) END)) AS fee_gbp
+    FROM mart.fact_transactions
+    GROUP BY initiated_date_key / 100 * 100 + 1
+)
+INSERT INTO @checks
+SELECT 14, N'Monthly GBP fees reconcile to transactions', COUNT_BIG(*)
+FROM expected AS e
+FULL OUTER JOIN mart.vw_monthly_business_metrics AS m
+    ON m.month_date_key = e.month_key
+WHERE (e.month_key IS NOT NULL AND m.month_date_key IS NULL)
+   OR COALESCE(e.fee_gbp, 0) <> COALESCE(m.transfer_fee_gbp, 0);
+
+SELECT check_number, check_name, failed_rows,
+       CASE WHEN failed_rows = 0 THEN 'PASS' ELSE 'FAIL' END AS result
+FROM @checks
+WHERE check_number = 14;
+
 IF EXISTS (SELECT 1 FROM @checks WHERE failed_rows <> 0)
 BEGIN
     THROW 51020, 'NovaPay analytics-mart validation failed. Review failed_rows.', 1;
 END;
 
-PRINT N'NovaPay analytics mart succeeded: 8 tables, 3 metric views and all 13 checks passed.';
+PRINT N'NovaPay analytics mart succeeded: 8 tables, 3 metric views and all 14 checks passed.';
 GO
